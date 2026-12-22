@@ -274,7 +274,9 @@ gated.
 
 ```mermaid
 flowchart LR
-    A[Weekly schedule] --> B[Train: Goodbooks + app ratings]
+    A[Weekly schedule] --> S{Inputs moved<br/>since the live model?}
+    S -- no --> Z[Skip the run]
+    S -- yes --> B[Train: Goodbooks + app ratings]
     B --> C[Evaluate on the held-out test split]
     C --> CF[Fingerprint probe readers]
     CF --> D{Promotion gate<br/>live + reference}
@@ -304,6 +306,26 @@ rather than accidental.
 `ml/model_registry.json` keeps the production version and the last 50 runs with their metrics and
 decisions - the audit trail for "why is this model live?". A model trained without a ranker is
 compared against the stage-1 rows instead, so the gate still works if the second stage is skipped.
+
+**Skipping a retrain that cannot change anything.** A scheduled run first hashes everything it
+depends on: the contents of the Goodbooks dump, the Open Library enrichment and recent-releases
+caches, the BPR and ranker settings, and the number of app ratings. If that fingerprint matches the
+one stored with the live model, the run stops before the embedding step and the later steps are
+skipped with it.
+
+This was not theoretical. Eleven scheduled runs between 12 October and 21 December 2026 trained on
+inputs that never moved: a static Goodbooks dump, a packaged recent-releases file and an app with no
+traffic. Rated-only NDCG@20 alternated between 0.3077 and 0.3097, and probe overlap alternated
+between 100% and 82%, because consecutive runs were landing on one of two near-identical models
+depending on whether the dataset cache was restored. The registry filled with interchangeable
+entries and the drift comparison was measuring build-to-build noise instead of anything about the
+model. The fingerprint check is what makes a drift signal worth reading: after it, two models being
+compared differ because an input differed.
+
+The hash is over file contents rather than timestamps, since a cache restore or a re-download
+rewrites mtimes without changing a byte. It covers the settings too, so retuning a hyperparameter
+forces a retrain even when no data moved. A manual run from the Actions tab always retrains, which
+is the escape hatch when the fingerprint is wrong about something.
 
 **Closing the loop.** `--app-feedback` appends ratings from the app's `interactions` table to the
 training data as extra users (loved → 5, liked → 4, disliked → 2; "want to read" is intent, not an

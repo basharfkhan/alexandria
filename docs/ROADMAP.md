@@ -116,6 +116,8 @@ The ratings data ends in 2017, so no amount of model work could surface *Project
 - [x] Drift monitoring: a pinned reference model that bounds cumulative regression, plus a fixed
       probe cohort whose recommendations are compared run to run (prediction drift) and training
       inputs whose shape is tracked (input drift). Needs no traffic.
+- [x] Skip a scheduled retrain whose inputs are byte-identical to the live model's, so the registry
+      stops filling with interchangeable models and a drift signal means an input moved.
 - [ ] Alembic migrations, structured logging, Sentry/OpenTelemetry.
 
 ### Phase 13 - Product polish ⬜

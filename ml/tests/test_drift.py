@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -9,8 +11,10 @@ from alexandria_ml.drift import (
     compare_inputs,
     fingerprint,
     input_stats,
+    inputs_unchanged,
     jaccard,
     resolve_probe_books,
+    source_fingerprint,
     summarise,
     total_variation,
 )
@@ -146,3 +150,99 @@ def test_summarise_handles_a_first_run():
                                        "popularity_pct_shift": 0.01, "genre_shift": 0.02,
                                        "warnings": []}})
     assert "nothing unusual" in quiet
+
+
+# --- skipping a retrain whose inputs have not moved ------------------------------------------
+
+
+@pytest.fixture
+def sources(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "ratings.csv").write_text("user,book,rating\n1,1,5\n", encoding="utf-8")
+    (raw / "books.csv").write_text("id,title\n1,Dune\n", encoding="utf-8")
+    recent = tmp_path / "recent.jsonl"
+    recent.write_text('{"title": "Project Hail Mary"}\n', encoding="utf-8")
+    return raw, recent
+
+
+SETTINGS = {"dim": 64, "epochs": 20, "n_ratings": 100}
+
+
+def test_fingerprint_is_stable_across_calls(sources):
+    raw, recent = sources
+    assert source_fingerprint([raw, recent], SETTINGS) == source_fingerprint([raw, recent], SETTINGS)
+
+
+def test_fingerprint_ignores_a_redownload_that_changed_no_bytes(sources):
+    """A cache restore or re-download rewrites mtimes. That is not a reason to retrain."""
+    raw, recent = sources
+    before = source_fingerprint([raw, recent], SETTINGS)
+    os.utime(raw / "ratings.csv", (0, 0))
+    assert source_fingerprint([raw, recent], SETTINGS) == before
+
+
+def test_fingerprint_follows_the_data(sources):
+    raw, recent = sources
+    before = source_fingerprint([raw, recent], SETTINGS)
+    (raw / "ratings.csv").write_text("user,book,rating\n1,1,5\n2,1,4\n", encoding="utf-8")
+    assert source_fingerprint([raw, recent], SETTINGS) != before
+
+
+def test_fingerprint_follows_a_new_file_in_the_data_directory(sources):
+    raw, recent = sources
+    before = source_fingerprint([raw, recent], SETTINGS)
+    (raw / "tags.csv").write_text("tag\nsci-fi\n", encoding="utf-8")
+    assert source_fingerprint([raw, recent], SETTINGS) != before
+
+
+def test_fingerprint_follows_the_settings(sources):
+    """Retuning a hyperparameter has to force a retrain even though no input file moved."""
+    raw, recent = sources
+    before = source_fingerprint([raw, recent], SETTINGS)
+    assert source_fingerprint([raw, recent], {**SETTINGS, "dim": 96}) != before
+
+
+def test_fingerprint_follows_new_app_ratings(sources):
+    """The app collecting real feedback is exactly the case that should break the skip."""
+    raw, recent = sources
+    before = source_fingerprint([raw, recent], SETTINGS)
+    assert source_fingerprint([raw, recent], {**SETTINGS, "n_ratings": 112}) != before
+
+
+def test_fingerprint_tolerates_absent_inputs(sources, tmp_path):
+    """A run with no enrichment file still fingerprints, it just covers less."""
+    raw, recent = sources
+    assert source_fingerprint([raw, None, tmp_path / "missing.gz"], SETTINGS)
+
+
+def test_skips_when_the_live_model_saw_these_inputs():
+    registry = {"production": "20261221-123422",
+                "history": [{"model_version": "20261221-123422", "inputs": {"fingerprint": "abc123"}}]}
+    assert inputs_unchanged("abc123", registry) == "20261221-123422"
+
+
+def test_retrains_when_the_inputs_moved():
+    registry = {"production": "20261221-123422",
+                "history": [{"model_version": "20261221-123422", "inputs": {"fingerprint": "abc123"}}]}
+    assert inputs_unchanged("def456", registry) is None
+
+
+def test_retrains_when_the_live_model_predates_fingerprinting():
+    """Models trained before this existed carry no fingerprint, so the first run after it retrains."""
+    registry = {"production": "20261005-120127",
+                "history": [{"model_version": "20261005-120127", "inputs": {"n_books": 12220}}]}
+    assert inputs_unchanged("abc123", registry) is None
+
+
+def test_retrains_when_there_is_no_live_model():
+    assert inputs_unchanged("abc123", {"history": []}) is None
+
+
+def test_input_comparison_ignores_the_fingerprint():
+    """The fingerprint rides along in the same dict as the stats; it is not a number to diff."""
+    current = {"n_books": 12220, "n_ratings": 5976479, "fingerprint": "adfd2020261e6038"}
+    previous = {"n_books": 12220, "n_ratings": 5976479, "fingerprint": "0000000000000000"}
+    drift = compare_inputs(current, previous)
+    assert drift["warnings"] == []
+    assert "fingerprint" not in drift["changes"]

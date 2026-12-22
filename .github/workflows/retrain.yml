@@ -51,19 +51,27 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install ./core "./ml[sbert,tracking]" ./api
 
+      # On a schedule, train only when something upstream actually moved: with a static catalog and
+      # a quiet app the run would otherwise rebuild the live model and fill the registry with
+      # duplicates. A manual run always retrains, which is the escape hatch.
       - name: Train
+        id: train
         working-directory: ml
         env:
           ALEXANDRIA_DISABLE_MLFLOW: "1"
-        run: python -m alexandria_ml.pipeline
+        run: >
+          python -m alexandria_ml.pipeline
+          ${{ github.event_name == 'schedule' && '--skip-if-unchanged' || '' }}
 
       - name: Promotion gate
         id: promote
+        if: steps.train.outputs.retrained != 'false'
         continue-on-error: true # the summary and artifacts are useful either way
         working-directory: ml
         run: python -m alexandria_ml.promote --artifacts artifacts
 
       - name: Upload model artifacts
+        if: steps.train.outputs.retrained != 'false'
         uses: actions/upload-artifact@v4
         with:
           name: model-${{ steps.promote.outputs.model_version || github.run_id }}
@@ -81,12 +89,13 @@ jobs:
 
       - name: Deploy promoted model
         # Seeding upserts the catalog; the API hot-reloads within a minute (no redeploy).
-        if: steps.promote.outputs.promote == 'true' && inputs.deploy != false && env.DATABASE_URL != ''
+        if: steps.train.outputs.retrained != 'false' && steps.promote.outputs.promote == 'true'
+          && inputs.deploy != false && env.DATABASE_URL != ''
         working-directory: api
         run: python -m app.seed --artifacts ../ml/artifacts
 
       - name: Commit registry
-        if: always()
+        if: steps.train.outputs.retrained != 'false'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

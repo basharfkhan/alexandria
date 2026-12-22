@@ -27,7 +27,7 @@ from alexandria_ml.data.preprocess import build_dataset, save_dataset, train_tes
 from alexandria_ml.data.recent_books import CACHE_PATH as RECENT_FETCHED
 from alexandria_ml.data.recent_books import PACKAGED_CACHE as RECENT_CACHE
 from alexandria_ml.data.synthetic import make_synthetic
-from alexandria_ml.drift import fingerprint, input_stats
+from alexandria_ml.drift import fingerprint, input_stats, inputs_unchanged, source_fingerprint
 from alexandria_ml.evaluate import (
     SERVED_AUTHOR_CAP,
     SERVED_DIVERSITY,
@@ -39,6 +39,7 @@ from alexandria_ml.export import export_artifacts
 from alexandria_ml.features.embeddings import content_embeddings
 from alexandria_ml.models.bpr import BPRConfig, cached_bpr
 from alexandria_ml.ranker import RankerConfig, train_ranker
+from alexandria_ml.registry import REGISTRY_PATH, load_registry
 from alexandria_ml.tracking import Tracker
 
 log = logging.getLogger("alexandria.pipeline")
@@ -62,6 +63,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="also train on ratings collected by the live app (needs DATABASE_URL)")
     p.add_argument("--ranker-users", type=int, default=RankerConfig.max_users)
     p.add_argument("--artifact-dir", default=str(ARTIFACT_DIR))
+    p.add_argument("--skip-if-unchanged", action="store_true",
+                   help="exit without retraining if the live model was trained on these exact inputs")
+    p.add_argument("--registry", default=str(REGISTRY_PATH), help="model registry, for --skip-if-unchanged")
     return p.parse_args(argv)
 
 
@@ -100,6 +104,39 @@ def main(argv=None) -> dict:
             if len(app_ratings):
                 ds.ratings = pd.concat([ds.ratings, app_ratings], ignore_index=True)
                 tracker.log_params({"app_ratings": len(app_ratings), "app_users": app_ratings.user_idx.nunique()})
+
+    # 1c. Nothing upstream changes week to week once the catalog is static and the app is quiet, so a
+    # scheduled retrain reproduces the live model. Stop here rather than spend the compute, and leave
+    # any later drift comparison meaning something instead of measuring build-to-build noise.
+    inputs = {
+        **input_stats(ds.books, ds.ratings),
+        "fingerprint": source_fingerprint(
+            [raw_dir, enrichment, recent],
+            {
+                "dataset": dataset_name,
+                "bpr": cfg.to_dict(),
+                "embedder": args.embedder,
+                "final_fit": not args.no_final_fit,
+                "ranker": not args.no_ranker,
+                "ranker_users": args.ranker_users,
+                "recent_books": not args.no_recent_books,
+                "n_ratings": len(ds.ratings),
+            },
+        ),
+    }
+    log.info("input fingerprint %s", inputs["fingerprint"])
+    if args.skip_if_unchanged:
+        live = inputs_unchanged(inputs["fingerprint"], load_registry(Path(args.registry)))
+        if live:
+            log.info("inputs unchanged since %s - skipping retrain", live)
+            if output_path := os.getenv("GITHUB_OUTPUT"):
+                with Path(output_path).open("a", encoding="utf-8") as fh:
+                    fh.write("retrained=false\n")
+            if summary_path := os.getenv("GITHUB_STEP_SUMMARY"):
+                with Path(summary_path).open("a", encoding="utf-8") as fh:
+                    fh.write(f"### Retraining skipped\n\nInputs unchanged since `{live}`"
+                             f" (fingerprint `{inputs['fingerprint']}`).\n")
+            return {"skipped": True, "live_model": live, "inputs": inputs}
 
     # 2. Content embeddings
     content, method = content_embeddings(ds.books, processed, args.embedder)
@@ -176,7 +213,7 @@ def main(argv=None) -> dict:
             "ranker": ranker_info,
             "metrics": results,
             "fingerprint": probes,
-            "inputs": input_stats(ds.books, ds.ratings),
+            "inputs": inputs,
         },
         ranker=booster if reranker is not None else None,
     )

@@ -210,12 +210,19 @@ python -m alexandria_ml.promote --artifacts artifacts   # gate + drift: exit 0 =
 python ../docs/media/results_chart.py                   # redraw the results chart from the manifest
 ```
 
-`.github/workflows/retrain.yml` runs this weekly: train → evaluate → fingerprint a fixed cohort of
+`.github/workflows/retrain.yml` runs this weekly: skip the run if nothing it depends on has moved
+since the live model → train → evaluate → fingerprint a fixed cohort of
 probe readers → compare against the live model *and* a pinned reference in `ml/model_registry.json`
 → seed the database only when promoted (the API hot-reloads within a minute). A rejected model is
 still recorded, and the run fails loudly. Drift in what the probe readers are shown is reported
 alongside the gate: it warns rather than blocks, because a better model is allowed to change its
 mind. See [ARCHITECTURE.md → Drift monitoring](docs/ARCHITECTURE.md#drift-monitoring).
+
+The skip earns its place: eleven scheduled runs between October and December 2026 trained on inputs
+that had not changed, and produced one of two interchangeable models depending on whether the
+dataset cache was restored. Hashing the inputs (file contents, not timestamps, plus the training
+settings and the app-rating count) stops that, and leaves the drift comparison measuring real
+differences rather than build-to-build noise. A manual run always retrains.
 
 Without production traffic yet, `python -m alexandria_ml.simulate_traffic --readers 20` replays
 real Goodbooks readers through the API - they onboard with books they loved and answer

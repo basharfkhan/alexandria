@@ -22,8 +22,11 @@ against stored output rather than needing the previous model's artifacts.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -291,3 +294,45 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def source_fingerprint(paths: Iterable[Path | None], settings: Mapping[str, object]) -> str:
+    """A hash of everything a training run depends on: the data files and the settings.
+
+    With no app traffic and a static catalog, nothing feeding the pipeline changes from one week
+    to the next, so a scheduled retrain produces a model indistinguishable from the live one. This
+    is what lets the run skip itself instead. File contents rather than mtimes, because a
+    re-download rewrites the timestamp without changing a byte.
+    """
+    digest = hashlib.sha256()
+    for path in sorted(p for p in paths if p is not None):
+        if not path.exists():
+            continue
+        digest.update(str(path.name).encode())
+        if path.is_dir():
+            for child in sorted(path.rglob("*")):
+                if child.is_file():
+                    digest.update(child.name.encode())
+                    digest.update(_file_digest(child))
+        else:
+            digest.update(_file_digest(path))
+    digest.update(json.dumps(settings, sort_keys=True, default=str).encode())
+    return digest.hexdigest()[:16]
+
+
+def _file_digest(path: Path, chunk: int = 1 << 20) -> bytes:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while block := fh.read(chunk):
+            h.update(block)
+    return h.digest()
+
+
+def inputs_unchanged(fingerprint: str, registry: dict) -> str | None:
+    """The live model's version if it was trained on exactly these inputs, else None."""
+    from alexandria_ml.registry import live_model
+
+    live = live_model(registry) or {}
+    if (live.get("inputs") or {}).get("fingerprint") == fingerprint:
+        return live.get("model_version")
+    return None
